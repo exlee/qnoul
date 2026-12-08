@@ -263,6 +263,51 @@ fn to_object<T: Serialize>(row: &T) -> Map<String, Value> {
     }
 }
 
+/// Exponential backoff with jitter; server `retry-after-ms` / `retry-after` headers win.
+#[derive(Clone, Copy, Debug)]
+pub struct RetryPolicy {
+    /// Retries after the first attempt.
+    pub max_retries: u32,
+    pub initial: std::time::Duration,
+    pub max: std::time::Duration,
+    /// Fraction of each delay randomly subtracted, 0 to 1.
+    pub jitter: f64,
+}
+
+pub const RETRY_POLICY: RetryPolicy = RetryPolicy {
+    max_retries: 8,
+    initial: std::time::Duration::from_millis(500),
+    max: std::time::Duration::from_secs(30),
+    jitter: 0.25,
+};
+
+/// 408, 429 and 5xx are worth retrying.
+pub fn is_retryable_status(status: u16) -> bool {
+    matches!(status, 408 | 429 | 500..=599)
+}
+
+/// Server delay from `retry-after-ms`, else `retry-after` in seconds.
+pub fn parse_retry_after(retry_after_ms: Option<&str>, retry_after: Option<&str>) -> Option<std::time::Duration> {
+    let number = |s: &str| s.trim().parse::<f64>().ok().filter(|n| n.is_finite() && *n >= 0.0);
+    retry_after_ms
+        .and_then(number)
+        .map(|ms| std::time::Duration::from_secs_f64(ms / 1000.0))
+        .or_else(|| retry_after.and_then(number).map(std::time::Duration::from_secs_f64))
+}
+
+/// Wait before retry number `attempt` (0-based); `random` is uniform in [0, 1).
+pub fn retry_delay(
+    policy: &RetryPolicy,
+    attempt: u32,
+    random: f64,
+    server: Option<std::time::Duration>,
+) -> std::time::Duration {
+    server.unwrap_or_else(|| {
+        let exponential = policy.initial.saturating_mul(2u32.saturating_pow(attempt)).min(policy.max);
+        exponential.mul_f64(1.0 - random.clamp(0.0, 1.0) * policy.jitter)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -398,6 +443,35 @@ mod tests {
     fn missing_answer_is_an_error() {
         let rows = vec![Row::Noul(NoulRow { positive: Some("a".into()), negative: None, instructions: None })];
         assert!(parse_response(&rows, &Value::Null, &json!({"answers": {}})).is_err());
+    }
+
+    proptest! {
+        #[test]
+        fn backoff_grows_within_bounds(attempt in 0u32..40, random in 0.0f64..1.0) {
+            let p = RETRY_POLICY;
+            let delay = retry_delay(&p, attempt, random, None);
+            prop_assert!(delay <= p.max);
+            prop_assert!(delay >= retry_delay(&p, attempt, 1.0, None));
+            prop_assert!(retry_delay(&p, attempt + 1, 0.0, None) >= retry_delay(&p, attempt, 0.0, None));
+        }
+
+        #[test]
+        fn server_delay_wins(attempt in 0u32..40, random in 0.0f64..1.0, ms in 0u64..1_000_000) {
+            let server = parse_retry_after(Some(&ms.to_string()), Some("1"));
+            prop_assert_eq!(server, Some(std::time::Duration::from_millis(ms)));
+            prop_assert_eq!(retry_delay(&RETRY_POLICY, attempt, random, server), server.unwrap());
+        }
+
+        #[test]
+        fn retry_after_seconds_used_without_ms(secs in 0u64..100_000, junk in "[a-z]{0,5}") {
+            prop_assert_eq!(parse_retry_after(Some(&junk), Some(&secs.to_string())),
+                Some(std::time::Duration::from_secs(secs)));
+        }
+
+        #[test]
+        fn success_is_never_retried(status in 200u16..300) {
+            prop_assert!(!is_retryable_status(status));
+        }
     }
 
     fn one(specs: Result<Vec<Spec>>) -> std::result::Result<Spec, TestCaseError> {

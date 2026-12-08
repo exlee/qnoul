@@ -96,10 +96,10 @@ fn run(args: Args) -> Result<(), String> {
             .iter()
             .enumerate()
             .map(|(s, (rows, state, body))| {
-                let (agent, url, api_key) = (&agent, &url, &api_key);
+                let (agent, url, api_key, verbose) = (&agent, &url, &api_key, args.verbose);
                 scope.spawn(move || {
                     let request = Instant::now();
-                    let reply = send(agent, url, api_key, body).map_err(|e| format!("spec {s}: {e}"))?;
+                    let reply = send(agent, url, api_key, body, s, verbose).map_err(|e| format!("spec {s}: {e}"))?;
                     let out = qnoul::parse_response(rows, state, &reply).map_err(|e| format!("spec {s}: {e}"))?;
                     Ok((out, request.elapsed(), reply.get("usage").cloned().unwrap_or(Value::Null)))
                 })
@@ -126,21 +126,65 @@ fn run(args: Args) -> Result<(), String> {
     Ok(())
 }
 
-fn send(agent: &ureq::Agent, url: &str, api_key: &str, body: &Value) -> Result<Value, String> {
-    let mut response = agent
+enum Attempt {
+    Done(Value),
+    Retry(String, Option<Duration>),
+    Fail(String),
+}
+
+fn attempt(agent: &ureq::Agent, url: &str, api_key: &str, body: &Value) -> Attempt {
+    let mut response = match agent
         .post(url)
         .header("Authorization", format!("Bearer {api_key}"))
         .send_json(body)
-        .map_err(|e| format!("request failed: {e}"))?;
+    {
+        Ok(response) => response,
+        Err(e) => return Attempt::Retry(format!("request failed: {e}"), None),
+    };
     let status = response.status();
-    let text = response
-        .body_mut()
-        .read_to_string()
-        .map_err(|e| format!("reading response: {e}"))?;
-    if !status.is_success() {
-        return Err(format!("HTTP {status}: {text}"));
+    let header = |name: &str| response.headers().get(name).and_then(|v| v.to_str().ok()).map(str::to_string);
+    let server = qnoul::parse_retry_after(header("retry-after-ms").as_deref(), header("retry-after").as_deref());
+    let text = match response.body_mut().read_to_string() {
+        Ok(text) => text,
+        Err(e) => return Attempt::Retry(format!("reading response: {e}"), None),
+    };
+    match status.as_u16() {
+        code if qnoul::is_retryable_status(code) => Attempt::Retry(format!("HTTP {status}: {text}"), server),
+        _ if !status.is_success() => Attempt::Fail(format!("HTTP {status}: {text}")),
+        _ => match serde_json::from_str(&text) {
+            Ok(value) => Attempt::Done(value),
+            Err(e) => Attempt::Fail(format!("invalid response JSON: {e}")),
+        },
     }
-    serde_json::from_str(&text).map_err(|e| format!("invalid response JSON: {e}"))
+}
+
+fn random_unit() -> f64 {
+    use std::hash::{BuildHasher, Hasher};
+    let bits = std::collections::hash_map::RandomState::new().build_hasher().finish();
+    (bits >> 11) as f64 / (1u64 << 53) as f64
+}
+
+/// Send with backoff on 408, 429, 5xx and connection errors.
+fn send(agent: &ureq::Agent, url: &str, api_key: &str, body: &Value, spec: usize, verbose: bool) -> Result<Value, String> {
+    let policy = qnoul::RETRY_POLICY;
+    let mut retry = 0;
+    loop {
+        match attempt(agent, url, api_key, body) {
+            Attempt::Done(value) => return Ok(value),
+            Attempt::Fail(e) => return Err(e),
+            Attempt::Retry(e, _) if retry >= policy.max_retries => {
+                return Err(format!("{e} (gave up after {retry} retries)"));
+            }
+            Attempt::Retry(e, server) => {
+                let wait = qnoul::retry_delay(&policy, retry, random_unit(), server);
+                if verbose {
+                    eprintln!("spec={spec} retry={} wait={wait:?} reason={e}", retry + 1);
+                }
+                std::thread::sleep(wait);
+                retry += 1;
+            }
+        }
+    }
 }
 
 fn main() -> ExitCode {

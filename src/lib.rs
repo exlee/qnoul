@@ -49,34 +49,81 @@ fn non_empty(s: &str) -> Option<String> {
     (!s.is_empty()).then(|| s.to_string())
 }
 
-/// Parse question rows of one source.
-pub fn parse_rows(mode: Mode, format: Format, text: &str) -> Result<Vec<Row>> {
+/// One input source: question rows and the shared state and instruction it sets.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Input {
+    pub state: Option<String>,
+    pub instruction: Option<String>,
+    pub rows: Vec<Row>,
+}
+
+/// JSON object form: `{"state"?, "instruction"?, "questions": [rows]}`.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Document<T> {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instruction: Option<String>,
+    pub questions: Vec<T>,
+}
+
+/// Parse one input source.
+pub fn parse_input(mode: Mode, format: Format, text: &str) -> Result<Input> {
     match format {
         Format::Json => parse_json(mode, text),
-        Format::Csv => parse_csv(mode, text),
+        Format::Csv => parse_csv(mode, text).map(|rows| Input { rows, ..Input::default() }),
     }
 }
 
-fn parse_json(mode: Mode, text: &str) -> Result<Vec<Row>> {
-    let err = |e: serde_json::Error| format!("invalid JSON input: {e}");
-    match mode {
-        Mode::Noul => Ok(serde_json::from_str::<Vec<NoulRow>>(text)
-            .map_err(err)?
-            .into_iter()
-            .map(Row::Noul)
-            .collect()),
-        Mode::Choice => serde_json::from_str::<Vec<ChoiceRow>>(text)
-            .map_err(err)?
-            .into_iter()
-            .enumerate()
-            .map(|(i, row)| {
-                match row.criteria.values().all(|v| v.is_string() || v.is_null()) {
-                    true => Ok(Row::Choice(row)),
-                    false => Err(format!("row {i}: criteria values must be strings or null")),
-                }
-            })
-            .collect(),
+/// Join sources in order; two sources that set different state or instruction are an error.
+pub fn merge_inputs(inputs: Vec<Input>) -> Result<Input> {
+    fn pick(name: &str, a: Option<String>, b: Option<String>) -> Result<Option<String>> {
+        match (a, b) {
+            (Some(a), Some(b)) if a != b => Err(format!("input sources set different {name} values")),
+            (a, b) => Ok(a.or(b)),
+        }
     }
+    inputs.into_iter().try_fold(Input::default(), |acc, next| {
+        Ok(Input {
+            state: pick("state", acc.state, next.state)?,
+            instruction: pick("instruction", acc.instruction, next.instruction)?,
+            rows: acc.rows.into_iter().chain(next.rows).collect(),
+        })
+    })
+}
+
+fn parse_json(mode: Mode, text: &str) -> Result<Input> {
+    let value: Value = serde_json::from_str(text).map_err(|e| format!("invalid JSON input: {e}"))?;
+    let input = match mode {
+        Mode::Noul => json_input(value, Row::Noul)?,
+        Mode::Choice => json_input(value, Row::Choice)?,
+    };
+    for (i, row) in input.rows.iter().enumerate() {
+        if let Row::Choice(r) = row
+            && !r.criteria.values().all(|v| v.is_string() || v.is_null())
+        {
+            return Err(format!("row {i}: criteria values must be strings or null"));
+        }
+    }
+    Ok(input)
+}
+
+fn json_input<T: serde::de::DeserializeOwned>(value: Value, wrap: fn(T) -> Row) -> Result<Input> {
+    let err = |e: serde_json::Error| format!("invalid JSON input: {e}");
+    let doc: Document<T> = match value {
+        Value::Array(_) => Document {
+            state: None,
+            instruction: None,
+            questions: serde_json::from_value(value).map_err(err)?,
+        },
+        _ => serde_json::from_value(value).map_err(err)?,
+    };
+    Ok(Input {
+        state: doc.state,
+        instruction: doc.instruction,
+        rows: doc.questions.into_iter().map(wrap).collect(),
+    })
 }
 
 fn parse_csv(mode: Mode, text: &str) -> Result<Vec<Row>> {
@@ -261,8 +308,8 @@ mod tests {
                 .map(|r| vec![r.positive.clone().unwrap(), r.negative.clone().unwrap()])
                 .collect();
             let expected: Vec<Row> = rows.iter().cloned().map(Row::Noul).collect();
-            prop_assert_eq!(parse_rows(Mode::Noul, Format::Csv, &csv_text(&records)).map_err(TestCaseError::fail)?, expected.clone());
-            prop_assert_eq!(parse_rows(Mode::Noul, Format::Json, &serde_json::to_string(&rows).unwrap()).map_err(TestCaseError::fail)?, expected);
+            prop_assert_eq!(parse_input(Mode::Noul, Format::Csv, &csv_text(&records)).map_err(TestCaseError::fail)?.rows, expected.clone());
+            prop_assert_eq!(parse_input(Mode::Noul, Format::Json, &serde_json::to_string(&rows).unwrap()).map_err(TestCaseError::fail)?.rows, expected);
         }
 
         #[test]
@@ -274,8 +321,37 @@ mod tests {
                 }).collect())
                 .collect();
             let expected: Vec<Row> = rows.iter().cloned().map(Row::Choice).collect();
-            prop_assert_eq!(parse_rows(Mode::Choice, Format::Csv, &csv_text(&records)).map_err(TestCaseError::fail)?, expected.clone());
-            prop_assert_eq!(parse_rows(Mode::Choice, Format::Json, &serde_json::to_string(&rows).unwrap()).map_err(TestCaseError::fail)?, expected);
+            prop_assert_eq!(parse_input(Mode::Choice, Format::Csv, &csv_text(&records)).map_err(TestCaseError::fail)?.rows, expected.clone());
+            prop_assert_eq!(parse_input(Mode::Choice, Format::Json, &serde_json::to_string(&rows).unwrap()).map_err(TestCaseError::fail)?.rows, expected);
+        }
+
+        #[test]
+        fn json_object_form_carries_state_and_instruction(
+            rows in noul_rows(),
+            state in prop::option::of(TEXT),
+            instruction in prop::option::of(TEXT),
+        ) {
+            let doc = Document { state: state.clone(), instruction: instruction.clone(), questions: rows.clone() };
+            let input = parse_input(Mode::Noul, Format::Json, &serde_json::to_string(&doc).unwrap())
+                .map_err(TestCaseError::fail)?;
+            prop_assert_eq!(input.state, state);
+            prop_assert_eq!(input.instruction, instruction);
+            prop_assert_eq!(input.rows, rows.into_iter().map(Row::Noul).collect::<Vec<_>>());
+        }
+
+        #[test]
+        fn merge_keeps_rows_and_rejects_conflicts(a in TEXT, b in TEXT, rows in noul_rows()) {
+            let typed: Vec<Row> = rows.into_iter().map(Row::Noul).collect();
+            let first = Input { state: Some(a.clone()), instruction: None, rows: typed.clone() };
+            let second = Input { state: Some(b.clone()), instruction: Some(b.clone()), rows: typed.clone() };
+            let merged = merge_inputs(vec![first, second]);
+            if a == b {
+                let merged = merged.map_err(TestCaseError::fail)?;
+                prop_assert_eq!(merged.rows, typed.iter().chain(&typed).cloned().collect::<Vec<_>>());
+                prop_assert_eq!(merged.instruction, Some(b));
+            } else {
+                prop_assert!(merged.is_err());
+            }
         }
 
         #[test]

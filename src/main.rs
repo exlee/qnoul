@@ -63,16 +63,19 @@ fn run(args: Args) -> Result<(), String> {
         true => vec![None],
         false => args.files.iter().map(Some).collect(),
     };
-    let mut rows: Vec<Row> = Vec::new();
-    for source in sources {
-        rows.extend(qnoul::parse_rows(mode, args.input, &read_source(source)?)?);
-    }
+    let inputs = sources
+        .into_iter()
+        .map(|source| qnoul::parse_input(mode, args.input, &read_source(source)?))
+        .collect::<Result<Vec<_>, String>>()?;
+    let input = qnoul::merge_inputs(inputs)?;
+    let rows: Vec<Row> = input.rows;
     let state = match args.state.as_deref() {
         Some(s) if s.starts_with('@') => Some(read_source(Some(&PathBuf::from(&s[1..])))?),
         other => other.map(str::to_string),
     };
-    let state = qnoul::resolve_state(state, args.instruction.as_deref())?;
-    let body = qnoul::build_request(&rows, args.instruction.as_deref(), state, &args.model)?;
+    let instruction = args.instruction.or(input.instruction);
+    let state = qnoul::resolve_state(state.or(input.state), instruction.as_deref())?;
+    let body = qnoul::build_request(&rows, instruction.as_deref(), state, &args.model)?;
     let read_time = read.elapsed();
 
     let request = Instant::now();

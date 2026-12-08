@@ -49,15 +49,15 @@ fn non_empty(s: &str) -> Option<String> {
     (!s.is_empty()).then(|| s.to_string())
 }
 
-/// One input source: question rows and the shared state and instruction it sets.
+/// One request: question rows with their shared state and instruction.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct Input {
+pub struct Spec {
     pub state: Option<String>,
     pub instruction: Option<String>,
     pub rows: Vec<Row>,
 }
 
-/// JSON object form: `{"state"?, "instruction"?, "questions": [rows]}`.
+/// JSON spec: `{"state"?, "instruction"?, "questions": [rows]}`.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Document<T> {
@@ -68,62 +68,57 @@ pub struct Document<T> {
     pub questions: Vec<T>,
 }
 
-/// Parse one input source.
-pub fn parse_input(mode: Mode, format: Format, text: &str) -> Result<Input> {
-    match format {
-        Format::Json => parse_json(mode, text),
-        Format::Csv => parse_csv(mode, text).map(|rows| Input { rows, ..Input::default() }),
-    }
-}
-
-/// Join sources in order; two sources that set different state or instruction are an error.
-pub fn merge_inputs(inputs: Vec<Input>) -> Result<Input> {
-    fn pick(name: &str, a: Option<String>, b: Option<String>) -> Result<Option<String>> {
-        match (a, b) {
-            (Some(a), Some(b)) if a != b => Err(format!("input sources set different {name} values")),
-            (a, b) => Ok(a.or(b)),
-        }
-    }
-    inputs.into_iter().try_fold(Input::default(), |acc, next| {
-        Ok(Input {
-            state: pick("state", acc.state, next.state)?,
-            instruction: pick("instruction", acc.instruction, next.instruction)?,
-            rows: acc.rows.into_iter().chain(next.rows).collect(),
-        })
-    })
-}
-
-fn parse_json(mode: Mode, text: &str) -> Result<Input> {
-    let value: Value = serde_json::from_str(text).map_err(|e| format!("invalid JSON input: {e}"))?;
-    let input = match mode {
-        Mode::Noul => json_input(value, Row::Noul)?,
-        Mode::Choice => json_input(value, Row::Choice)?,
+/// Parse one input source into specs. JSON takes `SPEC`, `[SPEC]` or `[rows]`; CSV is one spec.
+pub fn parse_input(mode: Mode, format: Format, text: &str) -> Result<Vec<Spec>> {
+    let specs = match format {
+        Format::Json => parse_json(mode, text)?,
+        Format::Csv => vec![Spec { rows: parse_csv(mode, text)?, ..Spec::default() }],
     };
-    for (i, row) in input.rows.iter().enumerate() {
-        if let Row::Choice(r) = row
-            && !r.criteria.values().all(|v| v.is_string() || v.is_null())
-        {
-            return Err(format!("row {i}: criteria values must be strings or null"));
+    for (s, spec) in specs.iter().enumerate() {
+        for (i, row) in spec.rows.iter().enumerate() {
+            if let Row::Choice(r) = row
+                && !r.criteria.values().all(|v| v.is_string() || v.is_null())
+            {
+                return Err(format!("spec {s} row {i}: criteria values must be strings or null"));
+            }
         }
     }
-    Ok(input)
+    Ok(specs)
 }
 
-fn json_input<T: serde::de::DeserializeOwned>(value: Value, wrap: fn(T) -> Row) -> Result<Input> {
+fn parse_json(mode: Mode, text: &str) -> Result<Vec<Spec>> {
+    let value: Value = serde_json::from_str(text).map_err(|e| format!("invalid JSON input: {e}"))?;
+    match mode {
+        Mode::Noul => json_specs(value, Row::Noul),
+        Mode::Choice => json_specs(value, Row::Choice),
+    }
+}
+
+fn is_spec(value: &Value) -> bool {
+    value.as_object().is_some_and(|o| o.contains_key("questions"))
+}
+
+fn json_specs<T: serde::de::DeserializeOwned>(value: Value, wrap: fn(T) -> Row) -> Result<Vec<Spec>> {
     let err = |e: serde_json::Error| format!("invalid JSON input: {e}");
-    let doc: Document<T> = match value {
-        Value::Array(_) => Document {
+    let docs: Vec<Document<T>> = match &value {
+        Value::Array(items) if items.first().is_some_and(is_spec) => {
+            serde_json::from_value(value).map_err(err)?
+        }
+        Value::Array(_) => vec![Document {
             state: None,
             instruction: None,
             questions: serde_json::from_value(value).map_err(err)?,
-        },
-        _ => serde_json::from_value(value).map_err(err)?,
+        }],
+        _ => vec![serde_json::from_value(value).map_err(err)?],
     };
-    Ok(Input {
-        state: doc.state,
-        instruction: doc.instruction,
-        rows: doc.questions.into_iter().map(wrap).collect(),
-    })
+    Ok(docs
+        .into_iter()
+        .map(|doc| Spec {
+            state: doc.state,
+            instruction: doc.instruction,
+            rows: doc.questions.into_iter().map(wrap).collect(),
+        })
+        .collect())
 }
 
 fn parse_csv(mode: Mode, text: &str) -> Result<Vec<Row>> {
@@ -229,8 +224,8 @@ fn question(i: usize, row: &Row, instruction: Option<&str>) -> Result<Value> {
     Ok(q.into())
 }
 
-/// Pair each row with its answer: the row's fields plus the answer fields.
-pub fn parse_response(rows: &[Row], body: &Value) -> Result<Value> {
+/// Pair each row with its answer: the request state, the row's fields and the answer fields.
+pub fn parse_response(rows: &[Row], state: &Value, body: &Value) -> Result<Vec<Value>> {
     let answers = body
         .get("answers")
         .and_then(Value::as_object)
@@ -243,10 +238,13 @@ pub fn parse_response(rows: &[Row], body: &Value) -> Result<Value> {
                 .get(&name)
                 .and_then(Value::as_object)
                 .ok_or_else(|| format!("response has no answer {name}"))?;
-            let (mut out, keys): (Map<String, Value>, &[&str]) = match row {
+            let (fields, keys): (Map<String, Value>, &[&str]) = match row {
                 Row::Noul(r) => (to_object(r), &["noul"]),
                 Row::Choice(r) => (to_object(r), &["choice", "confidence", "probabilities"]),
             };
+            let mut out = Map::new();
+            out.insert("state".into(), state.clone());
+            out.extend(fields);
             for key in keys {
                 let value = answer
                     .get(*key)
@@ -255,8 +253,7 @@ pub fn parse_response(rows: &[Row], body: &Value) -> Result<Value> {
             }
             Ok(Value::Object(out))
         })
-        .collect::<Result<Vec<Value>>>()
-        .map(Value::Array)
+        .collect()
 }
 
 fn to_object<T: Serialize>(row: &T) -> Map<String, Value> {
@@ -308,8 +305,8 @@ mod tests {
                 .map(|r| vec![r.positive.clone().unwrap(), r.negative.clone().unwrap()])
                 .collect();
             let expected: Vec<Row> = rows.iter().cloned().map(Row::Noul).collect();
-            prop_assert_eq!(parse_input(Mode::Noul, Format::Csv, &csv_text(&records)).map_err(TestCaseError::fail)?.rows, expected.clone());
-            prop_assert_eq!(parse_input(Mode::Noul, Format::Json, &serde_json::to_string(&rows).unwrap()).map_err(TestCaseError::fail)?.rows, expected);
+            prop_assert_eq!(one(parse_input(Mode::Noul, Format::Csv, &csv_text(&records)))?.rows, expected.clone());
+            prop_assert_eq!(one(parse_input(Mode::Noul, Format::Json, &serde_json::to_string(&rows).unwrap()))?.rows, expected);
         }
 
         #[test]
@@ -321,8 +318,8 @@ mod tests {
                 }).collect())
                 .collect();
             let expected: Vec<Row> = rows.iter().cloned().map(Row::Choice).collect();
-            prop_assert_eq!(parse_input(Mode::Choice, Format::Csv, &csv_text(&records)).map_err(TestCaseError::fail)?.rows, expected.clone());
-            prop_assert_eq!(parse_input(Mode::Choice, Format::Json, &serde_json::to_string(&rows).unwrap()).map_err(TestCaseError::fail)?.rows, expected);
+            prop_assert_eq!(one(parse_input(Mode::Choice, Format::Csv, &csv_text(&records)))?.rows, expected.clone());
+            prop_assert_eq!(one(parse_input(Mode::Choice, Format::Json, &serde_json::to_string(&rows).unwrap()))?.rows, expected);
         }
 
         #[test]
@@ -332,26 +329,25 @@ mod tests {
             instruction in prop::option::of(TEXT),
         ) {
             let doc = Document { state: state.clone(), instruction: instruction.clone(), questions: rows.clone() };
-            let input = parse_input(Mode::Noul, Format::Json, &serde_json::to_string(&doc).unwrap())
-                .map_err(TestCaseError::fail)?;
+            let input = one(parse_input(Mode::Noul, Format::Json, &serde_json::to_string(&doc).unwrap()))?;
             prop_assert_eq!(input.state, state);
             prop_assert_eq!(input.instruction, instruction);
             prop_assert_eq!(input.rows, rows.into_iter().map(Row::Noul).collect::<Vec<_>>());
         }
 
         #[test]
-        fn merge_keeps_rows_and_rejects_conflicts(a in TEXT, b in TEXT, rows in noul_rows()) {
-            let typed: Vec<Row> = rows.into_iter().map(Row::Noul).collect();
-            let first = Input { state: Some(a.clone()), instruction: None, rows: typed.clone() };
-            let second = Input { state: Some(b.clone()), instruction: Some(b.clone()), rows: typed.clone() };
-            let merged = merge_inputs(vec![first, second]);
-            if a == b {
-                let merged = merged.map_err(TestCaseError::fail)?;
-                prop_assert_eq!(merged.rows, typed.iter().chain(&typed).cloned().collect::<Vec<_>>());
-                prop_assert_eq!(merged.instruction, Some(b));
-            } else {
-                prop_assert!(merged.is_err());
-            }
+        fn json_spec_list_keeps_each_spec(
+            specs in prop::collection::vec((prop::option::of(TEXT), prop::option::of(TEXT), choice_rows()), 1..4),
+        ) {
+            let docs: Vec<Document<ChoiceRow>> = specs.iter()
+                .map(|(state, instruction, rows)| Document { state: state.clone(), instruction: instruction.clone(), questions: rows.clone() })
+                .collect();
+            let parsed = parse_input(Mode::Choice, Format::Json, &serde_json::to_string(&docs).unwrap())
+                .map_err(TestCaseError::fail)?;
+            let expected: Vec<Spec> = specs.into_iter()
+                .map(|(state, instruction, rows)| Spec { state, instruction, rows: rows.into_iter().map(Row::Choice).collect() })
+                .collect();
+            prop_assert_eq!(parsed, expected);
         }
 
         #[test]
@@ -381,16 +377,17 @@ mod tests {
         }
 
         #[test]
-        fn response_pairs_rows_with_answers(rows in noul_rows(), seed in 0.0f64..1.0) {
+        fn response_pairs_rows_with_answers(rows in noul_rows(), seed in 0.0f64..1.0, state in TEXT) {
             let typed: Vec<Row> = rows.iter().cloned().map(Row::Noul).collect();
             let probability = |i: usize| (seed + i as f64) / rows.len() as f64;
             let answers: Map<String, Value> = (0..rows.len()).rev()
                 .map(|i| (question_name(i), json!({"type": "noul", "noul": probability(i)})))
                 .collect();
-            let out = parse_response(&typed, &json!({"answers": answers})).map_err(TestCaseError::fail)?;
-            let out = out.as_array().unwrap();
+            let state = Value::String(state);
+            let out = parse_response(&typed, &state, &json!({"answers": answers})).map_err(TestCaseError::fail)?;
             prop_assert_eq!(out.len(), rows.len());
             for (i, row) in rows.iter().enumerate() {
+                prop_assert_eq!(&out[i]["state"], &state);
                 prop_assert_eq!(out[i]["positive"].as_str(), row.positive.as_deref());
                 prop_assert_eq!(out[i]["noul"].as_f64(), Some(probability(i)));
             }
@@ -400,7 +397,13 @@ mod tests {
     #[test]
     fn missing_answer_is_an_error() {
         let rows = vec![Row::Noul(NoulRow { positive: Some("a".into()), negative: None, instructions: None })];
-        assert!(parse_response(&rows, &json!({"answers": {}})).is_err());
+        assert!(parse_response(&rows, &Value::Null, &json!({"answers": {}})).is_err());
+    }
+
+    fn one(specs: Result<Vec<Spec>>) -> std::result::Result<Spec, TestCaseError> {
+        let mut specs = specs.map_err(TestCaseError::fail)?;
+        prop_assert_eq!(specs.len(), 1);
+        Ok(specs.remove(0))
     }
 
     #[test]

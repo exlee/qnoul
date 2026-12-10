@@ -4,7 +4,7 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use clap::{ArgGroup, Parser};
-use qnoul::{Format, Mode};
+use qnoul_lib::{Format, Mode};
 use serde_json::Value;
 
 /// Ask TypeSafe AI noul or choice questions read as CSV or JSON rows.
@@ -65,7 +65,7 @@ fn run(args: Args) -> Result<(), String> {
     };
     let mut specs = Vec::new();
     for source in sources {
-        specs.extend(qnoul::parse_input(mode, args.input, &read_source(source)?)?);
+        specs.extend(qnoul_lib::parse_input(mode, args.input, &read_source(source)?)?);
     }
     let cli_state = match args.state.as_deref() {
         Some(s) if s.starts_with('@') => Some(read_source(Some(&PathBuf::from(&s[1..])))?),
@@ -76,9 +76,9 @@ fn run(args: Args) -> Result<(), String> {
         .enumerate()
         .map(|(s, spec)| {
             let instruction = args.instruction.clone().or(spec.instruction);
-            let state = qnoul::resolve_state(cli_state.clone().or(spec.state), instruction.as_deref())
+            let state = qnoul_lib::resolve_state(cli_state.clone().or(spec.state), instruction.as_deref())
                 .map_err(|e| format!("spec {s}: {e}"))?;
-            let body = qnoul::build_request(&spec.rows, instruction.as_deref(), state.clone(), &args.model)
+            let body = qnoul_lib::build_request(&spec.rows, instruction.as_deref(), state.clone(), &args.model)
                 .map_err(|e| format!("spec {s}: {e}"))?;
             Ok((spec.rows, state, body))
         })
@@ -90,7 +90,7 @@ fn run(args: Args) -> Result<(), String> {
         .http_status_as_error(false)
         .build()
         .into();
-    let url = format!("{}{}", args.base_url.trim_end_matches('/'), qnoul::SYSTEM_ONE_PATH);
+    let url = format!("{}{}", args.base_url.trim_end_matches('/'), qnoul_lib::SYSTEM_ONE_PATH);
     let results: Vec<Result<(Vec<Value>, Duration, Value), String>> = std::thread::scope(|scope| {
         let handles: Vec<_> = requests
             .iter()
@@ -100,7 +100,7 @@ fn run(args: Args) -> Result<(), String> {
                 scope.spawn(move || {
                     let request = Instant::now();
                     let reply = send(agent, url, api_key, body, s, verbose).map_err(|e| format!("spec {s}: {e}"))?;
-                    let out = qnoul::parse_response(rows, state, &reply).map_err(|e| format!("spec {s}: {e}"))?;
+                    let out = qnoul_lib::parse_response(rows, state, &reply).map_err(|e| format!("spec {s}: {e}"))?;
                     Ok((out, request.elapsed(), reply.get("usage").cloned().unwrap_or(Value::Null)))
                 })
             })
@@ -143,13 +143,13 @@ fn attempt(agent: &ureq::Agent, url: &str, api_key: &str, body: &Value) -> Attem
     };
     let status = response.status();
     let header = |name: &str| response.headers().get(name).and_then(|v| v.to_str().ok()).map(str::to_string);
-    let server = qnoul::parse_retry_after(header("retry-after-ms").as_deref(), header("retry-after").as_deref());
+    let server = qnoul_lib::parse_retry_after(header("retry-after-ms").as_deref(), header("retry-after").as_deref());
     let text = match response.body_mut().read_to_string() {
         Ok(text) => text,
         Err(e) => return Attempt::Retry(format!("reading response: {e}"), None),
     };
     match status.as_u16() {
-        code if qnoul::is_retryable_status(code) => Attempt::Retry(format!("HTTP {status}: {text}"), server),
+        code if qnoul_lib::is_retryable_status(code) => Attempt::Retry(format!("HTTP {status}: {text}"), server),
         _ if !status.is_success() => Attempt::Fail(format!("HTTP {status}: {text}")),
         _ => match serde_json::from_str(&text) {
             Ok(value) => Attempt::Done(value),
@@ -166,7 +166,7 @@ fn random_unit() -> f64 {
 
 /// Send with backoff on 408, 429, 5xx and connection errors.
 fn send(agent: &ureq::Agent, url: &str, api_key: &str, body: &Value, spec: usize, verbose: bool) -> Result<Value, String> {
-    let policy = qnoul::RETRY_POLICY;
+    let policy = qnoul_lib::RETRY_POLICY;
     let mut retry = 0;
     loop {
         match attempt(agent, url, api_key, body) {
@@ -176,7 +176,7 @@ fn send(agent: &ureq::Agent, url: &str, api_key: &str, body: &Value, spec: usize
                 return Err(format!("{e} (gave up after {retry} retries)"));
             }
             Attempt::Retry(e, server) => {
-                let wait = qnoul::retry_delay(&policy, retry, random_unit(), server);
+                let wait = qnoul_lib::retry_delay(&policy, retry, random_unit(), server);
                 if verbose {
                     eprintln!("spec={spec} retry={} wait={wait:?} reason={e}", retry + 1);
                 }

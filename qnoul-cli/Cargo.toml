@@ -1,0 +1,14 @@
+[package]
+name = "qnoul-cli"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "qnoul"
+path = "src/main.rs"
+
+[dependencies]
+qnoul-lib.workspace = true
+clap.workspace = true
+serde_json.workspace = true
+ureq.workspace = true

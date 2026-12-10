@@ -4,8 +4,7 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use clap::{ArgGroup, Parser};
-use qnoul_lib::{Format, Mode};
-use serde_json::Value;
+use qnoul_lib::{Client, DEFAULT_BASE_URL, DEFAULT_MODEL, DEFAULT_TIMEOUT, Format, Mode};
 
 /// Ask TypeSafe AI noul or choice questions read as CSV or JSON rows.
 #[derive(Parser)]
@@ -26,12 +25,12 @@ struct Args {
     /// Content sent as state; @FILE reads the file
     #[arg(short, long)]
     state: Option<String>,
-    #[arg(short, long, env = "TYPESAFE_DEFAULT_MODEL", default_value = "jev-latest")]
+    #[arg(short, long, env = "TYPESAFE_DEFAULT_MODEL", default_value = DEFAULT_MODEL)]
     model: String,
-    #[arg(long, env = "TYPESAFE_BASE_URL", default_value = "https://api.typesafe.ai")]
+    #[arg(long, env = "TYPESAFE_BASE_URL", default_value = DEFAULT_BASE_URL)]
     base_url: String,
     /// Request timeout in seconds
-    #[arg(short, long, default_value_t = 10)]
+    #[arg(short, long, default_value_t = DEFAULT_TIMEOUT.as_secs())]
     timeout: u64,
     /// Timing and token usage to stderr
     #[arg(short, long)]
@@ -65,126 +64,43 @@ fn run(args: Args) -> Result<(), String> {
     };
     let mut specs = Vec::new();
     for source in sources {
-        specs.extend(qnoul_lib::parse_input(mode, args.input, &read_source(source)?)?);
+        specs.extend(qnoul_lib::parse_input(mode, args.input, &read_source(source)?).map_err(|e| e.to_string())?);
     }
     let cli_state = match args.state.as_deref() {
         Some(s) if s.starts_with('@') => Some(read_source(Some(&PathBuf::from(&s[1..])))?),
         other => other.map(str::to_string),
     };
-    let requests = specs
-        .into_iter()
-        .enumerate()
-        .map(|(s, spec)| {
-            let instruction = args.instruction.clone().or(spec.instruction);
-            let state = qnoul_lib::resolve_state(cli_state.clone().or(spec.state), instruction.as_deref())
-                .map_err(|e| format!("spec {s}: {e}"))?;
-            let body = qnoul_lib::build_request(&spec.rows, instruction.as_deref(), state.clone(), &args.model)
-                .map_err(|e| format!("spec {s}: {e}"))?;
-            Ok((spec.rows, state, body))
-        })
-        .collect::<Result<Vec<_>, String>>()?;
+    for (s, spec) in specs.iter_mut().enumerate() {
+        spec.instruction = args.instruction.clone().or(spec.instruction.take());
+        spec.state = cli_state.clone().or(spec.state.take());
+        spec.request(&args.model).map_err(|e| format!("spec {s}: {e}"))?;
+    }
     let read_time = read.elapsed();
 
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(args.timeout)))
-        .http_status_as_error(false)
-        .build()
-        .into();
-    let url = format!("{}{}", args.base_url.trim_end_matches('/'), qnoul_lib::SYSTEM_ONE_PATH);
-    let results: Vec<Result<(Vec<Value>, Duration, Value), String>> = std::thread::scope(|scope| {
-        let handles: Vec<_> = requests
-            .iter()
-            .enumerate()
-            .map(|(s, (rows, state, body))| {
-                let (agent, url, api_key, verbose) = (&agent, &url, &api_key, args.verbose);
-                scope.spawn(move || {
-                    let request = Instant::now();
-                    let reply = send(agent, url, api_key, body, s, verbose).map_err(|e| format!("spec {s}: {e}"))?;
-                    let out = qnoul_lib::parse_response(rows, state, &reply).map_err(|e| format!("spec {s}: {e}"))?;
-                    Ok((out, request.elapsed(), reply.get("usage").cloned().unwrap_or(Value::Null)))
-                })
-            })
-            .collect();
-        handles
-            .into_iter()
-            .map(|h| h.join().unwrap_or_else(|_| Err("request thread panicked".to_string())))
-            .collect()
-    });
+    let mut builder = Client::builder(api_key)
+        .base_url(&args.base_url)
+        .model(&args.model)
+        .timeout(Duration::from_secs(args.timeout));
+    if args.verbose {
+        builder = builder.on_retry(|e| {
+            eprintln!("spec={} retry={} wait={:?} reason={}", e.spec, e.retry, e.wait, e.reason);
+        });
+    }
+    let client = builder.build();
 
     let mut out = Vec::new();
-    for (s, result) in results.into_iter().enumerate() {
-        let (rows, request_time, usage) = result?;
+    for (s, result) in client.ask_all(&specs).into_iter().enumerate() {
+        let reply = result.map_err(|e| format!("spec {s}: {e}"))?;
         if args.verbose {
-            eprintln!("spec={s} rows={} request={request_time:?} usage={usage}", rows.len());
+            eprintln!("spec={s} rows={} request={:?} usage={}", reply.results.len(), reply.elapsed, reply.usage);
         }
-        out.extend(rows);
+        out.extend(reply.results);
     }
     println!("{}", serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?);
     if args.verbose {
-        eprintln!("specs={} read={read_time:?} total={:?}", requests.len(), total.elapsed());
+        eprintln!("specs={} read={read_time:?} total={:?}", specs.len(), total.elapsed());
     }
     Ok(())
-}
-
-enum Attempt {
-    Done(Value),
-    Retry(String, Option<Duration>),
-    Fail(String),
-}
-
-fn attempt(agent: &ureq::Agent, url: &str, api_key: &str, body: &Value) -> Attempt {
-    let mut response = match agent
-        .post(url)
-        .header("Authorization", format!("Bearer {api_key}"))
-        .send_json(body)
-    {
-        Ok(response) => response,
-        Err(e) => return Attempt::Retry(format!("request failed: {e}"), None),
-    };
-    let status = response.status();
-    let header = |name: &str| response.headers().get(name).and_then(|v| v.to_str().ok()).map(str::to_string);
-    let server = qnoul_lib::parse_retry_after(header("retry-after-ms").as_deref(), header("retry-after").as_deref());
-    let text = match response.body_mut().read_to_string() {
-        Ok(text) => text,
-        Err(e) => return Attempt::Retry(format!("reading response: {e}"), None),
-    };
-    match status.as_u16() {
-        code if qnoul_lib::is_retryable_status(code) => Attempt::Retry(format!("HTTP {status}: {text}"), server),
-        _ if !status.is_success() => Attempt::Fail(format!("HTTP {status}: {text}")),
-        _ => match serde_json::from_str(&text) {
-            Ok(value) => Attempt::Done(value),
-            Err(e) => Attempt::Fail(format!("invalid response JSON: {e}")),
-        },
-    }
-}
-
-fn random_unit() -> f64 {
-    use std::hash::{BuildHasher, Hasher};
-    let bits = std::collections::hash_map::RandomState::new().build_hasher().finish();
-    (bits >> 11) as f64 / (1u64 << 53) as f64
-}
-
-/// Send with backoff on 408, 429, 5xx and connection errors.
-fn send(agent: &ureq::Agent, url: &str, api_key: &str, body: &Value, spec: usize, verbose: bool) -> Result<Value, String> {
-    let policy = qnoul_lib::RETRY_POLICY;
-    let mut retry = 0;
-    loop {
-        match attempt(agent, url, api_key, body) {
-            Attempt::Done(value) => return Ok(value),
-            Attempt::Fail(e) => return Err(e),
-            Attempt::Retry(e, _) if retry >= policy.max_retries => {
-                return Err(format!("{e} (gave up after {retry} retries)"));
-            }
-            Attempt::Retry(e, server) => {
-                let wait = qnoul_lib::retry_delay(&policy, retry, random_unit(), server);
-                if verbose {
-                    eprintln!("spec={spec} retry={} wait={wait:?} reason={e}", retry + 1);
-                }
-                std::thread::sleep(wait);
-                retry += 1;
-            }
-        }
-    }
 }
 
 fn main() -> ExitCode {

@@ -1,48 +1,99 @@
-//! Pure core of qnoul: parse question rows, build the TypeSafe request, pair answers with rows.
+//! Ask TypeSafe AI noul and choice questions.
+//!
+//! Parse question rows ([`parse_input`]) or build a [`Spec`] in code, then ask with a [`Client`]:
+//!
+//! ```no_run
+//! use qnoul_lib::{Client, NoulRow, Spec};
+//!
+//! let client = Client::builder(std::env::var("TYPESAFE_API_KEY")?).build();
+//! let spec = Spec::new([NoulRow { positive: Some("is spam".into()), ..NoulRow::default() }])
+//!     .with_state("Buy cheap watches now");
+//! let reply = client.ask(&spec)?;
+//! println!("{}", serde_json::to_string_pretty(&reply.results)?);
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
+//!
+//! The pure parts (parsing, [`build_request`], [`parse_response`], [`retry_delay`]) do no I/O.
+//! Feature `clap` derives `clap::ValueEnum` for [`Format`].
+
+#![warn(missing_docs)]
+
+mod client;
+mod error;
+
+pub use client::{Client, ClientBuilder, DEFAULT_BASE_URL, DEFAULT_MODEL, DEFAULT_TIMEOUT, Reply, RetryEvent};
+pub use error::{Error, Result};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
-pub type Result<T> = std::result::Result<T, String>;
-
+/// Path of the systemone endpoint under the base URL.
 pub const SYSTEM_ONE_PATH: &str = "/v1/systemone";
 
+/// Question kind of every row in one input.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
+    /// Yes or no probability, with optional positive and negative descriptions.
     Noul,
+    /// One label out of several.
     Choice,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+/// Input text format.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "clap", derive(clap::ValueEnum))]
 pub enum Format {
+    /// One row per record: `positive,negative` or `label[=description],...`.
     Csv,
+    /// A spec object, a list of spec objects or a list of rows.
     Json,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+/// Noul question row.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NoulRow {
+    /// Description of the true case.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub positive: Option<String>,
+    /// Description of the false case.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub negative: Option<String>,
+    /// Instructions for this row; win over the spec instruction.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instructions: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+/// Choice question row.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ChoiceRow {
     /// Label to description, in order. Values are strings or null.
     pub criteria: Map<String, Value>,
+    /// Instructions for this row; win over the spec instruction.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instructions: Option<String>,
 }
 
+/// One question.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Row {
+    /// Noul question.
     Noul(NoulRow),
+    /// Choice question.
     Choice(ChoiceRow),
+}
+
+impl From<NoulRow> for Row {
+    fn from(row: NoulRow) -> Self {
+        Row::Noul(row)
+    }
+}
+
+impl From<ChoiceRow> for Row {
+    fn from(row: ChoiceRow) -> Self {
+        Row::Choice(row)
+    }
 }
 
 fn non_empty(s: &str) -> Option<String> {
@@ -52,19 +103,60 @@ fn non_empty(s: &str) -> Option<String> {
 /// One request: question rows with their shared state and instruction.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Spec {
+    /// Content the questions are about; falls back to the instruction.
     pub state: Option<String>,
+    /// Instructions for rows without their own.
     pub instruction: Option<String>,
+    /// Questions, asked as `q0`, `q1`, ...
     pub rows: Vec<Row>,
+}
+
+/// Request body of one spec, with the state it carries.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Request {
+    /// State sent in the body.
+    pub state: Value,
+    /// Complete systemone request body.
+    pub body: Value,
+}
+
+impl Spec {
+    /// Spec with the given rows and no state or instruction.
+    pub fn new<R: Into<Row>>(rows: impl IntoIterator<Item = R>) -> Self {
+        Spec { rows: rows.into_iter().map(Into::into).collect(), ..Spec::default() }
+    }
+
+    /// Set the state.
+    pub fn with_state(mut self, state: impl Into<String>) -> Self {
+        self.state = Some(state.into());
+        self
+    }
+
+    /// Set the instruction.
+    pub fn with_instruction(mut self, instruction: impl Into<String>) -> Self {
+        self.instruction = Some(instruction.into());
+        self
+    }
+
+    /// Build the systemone request for `model`.
+    pub fn request(&self, model: &str) -> Result<Request> {
+        let state = resolve_state(self.state.clone(), self.instruction.as_deref())?;
+        let body = build_request(&self.rows, self.instruction.as_deref(), state.clone(), model)?;
+        Ok(Request { state, body })
+    }
 }
 
 /// JSON spec: `{"state"?, "instruction"?, "questions": [rows]}`.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Document<T> {
+    /// Spec state.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state: Option<String>,
+    /// Spec instruction.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instruction: Option<String>,
+    /// Question rows.
     pub questions: Vec<T>,
 }
 
@@ -79,7 +171,7 @@ pub fn parse_input(mode: Mode, format: Format, text: &str) -> Result<Vec<Spec>> 
             if let Row::Choice(r) = row
                 && !r.criteria.values().all(|v| v.is_string() || v.is_null())
             {
-                return Err(format!("spec {s} row {i}: criteria values must be strings or null"));
+                return Err(Error::Input(format!("spec {s} row {i}: criteria values must be strings or null")));
             }
         }
     }
@@ -87,7 +179,7 @@ pub fn parse_input(mode: Mode, format: Format, text: &str) -> Result<Vec<Spec>> 
 }
 
 fn parse_json(mode: Mode, text: &str) -> Result<Vec<Spec>> {
-    let value: Value = serde_json::from_str(text).map_err(|e| format!("invalid JSON input: {e}"))?;
+    let value: Value = serde_json::from_str(text).map_err(|e| Error::Input(format!("invalid JSON input: {e}")))?;
     match mode {
         Mode::Noul => json_specs(value, Row::Noul),
         Mode::Choice => json_specs(value, Row::Choice),
@@ -99,7 +191,7 @@ fn is_spec(value: &Value) -> bool {
 }
 
 fn json_specs<T: serde::de::DeserializeOwned>(value: Value, wrap: fn(T) -> Row) -> Result<Vec<Spec>> {
-    let err = |e: serde_json::Error| format!("invalid JSON input: {e}");
+    let err = |e: serde_json::Error| Error::Input(format!("invalid JSON input: {e}"));
     let docs: Vec<Document<T>> = match &value {
         Value::Array(items) if items.first().is_some_and(is_spec) => {
             serde_json::from_value(value).map_err(err)?
@@ -131,7 +223,7 @@ fn parse_csv(mode: Mode, text: &str) -> Result<Vec<Row>> {
         .records()
         .enumerate()
         .map(|(i, record)| {
-            let record = record.map_err(|e| format!("invalid CSV input: {e}"))?;
+            let record = record.map_err(|e| Error::Input(format!("invalid CSV input: {e}")))?;
             match mode {
                 Mode::Noul => match record.len() {
                     2 => Ok(Row::Noul(NoulRow {
@@ -139,7 +231,7 @@ fn parse_csv(mode: Mode, text: &str) -> Result<Vec<Row>> {
                         negative: non_empty(&record[1]),
                         instructions: None,
                     })),
-                    n => Err(format!("row {i}: noul needs 2 fields (positive,negative), got {n}")),
+                    n => Err(Error::Input(format!("row {i}: noul needs 2 fields (positive,negative), got {n}"))),
                 },
                 Mode::Choice => Ok(Row::Choice(ChoiceRow {
                     criteria: record
@@ -158,14 +250,15 @@ fn parse_csv(mode: Mode, text: &str) -> Result<Vec<Row>> {
         .collect()
 }
 
-/// The `state` content: `--state` text, else the instruction text.
+/// The `state` content: the state text, else the instruction text.
 pub fn resolve_state(state: Option<String>, instruction: Option<&str>) -> Result<Value> {
     state
         .or_else(|| instruction.map(str::to_string))
         .map(Value::String)
-        .ok_or_else(|| "--state or --instruction is required".to_string())
+        .ok_or_else(|| Error::Input("state or instruction is required".into()))
 }
 
+/// Request name of question `i`.
 pub fn question_name(i: usize) -> String {
     format!("q{i}")
 }
@@ -173,7 +266,7 @@ pub fn question_name(i: usize) -> String {
 /// Build the systemone request body; each row becomes question `q<i>`.
 pub fn build_request(rows: &[Row], instruction: Option<&str>, state: Value, model: &str) -> Result<Value> {
     if rows.is_empty() {
-        return Err("no input rows".to_string());
+        return Err(Error::Input("no input rows".into()));
     }
     let questions = rows
         .iter()
@@ -201,7 +294,7 @@ fn question(i: usize, row: &Row, instruction: Option<&str>) -> Result<Value> {
                 criteria.insert("false".into(), n.clone().into());
             }
             if instructions.is_none() && criteria.is_empty() {
-                return Err(format!("row {i}: noul needs instructions, positive or negative"));
+                return Err(Error::Input(format!("row {i}: noul needs instructions, positive or negative")));
             }
             if let Some(text) = instructions {
                 q.insert("instructions".into(), text.into());
@@ -212,7 +305,7 @@ fn question(i: usize, row: &Row, instruction: Option<&str>) -> Result<Value> {
         }
         Row::Choice(r) => {
             if r.criteria.is_empty() {
-                return Err(format!("row {i}: choice needs at least one label"));
+                return Err(Error::Input(format!("row {i}: choice needs at least one label")));
             }
             q.insert("type".into(), "choice".into());
             if let Some(text) = instructions {
@@ -229,7 +322,7 @@ pub fn parse_response(rows: &[Row], state: &Value, body: &Value) -> Result<Vec<V
     let answers = body
         .get("answers")
         .and_then(Value::as_object)
-        .ok_or("response has no answers")?;
+        .ok_or_else(|| Error::Response("response has no answers".into()))?;
     rows.iter()
         .enumerate()
         .map(|(i, row)| {
@@ -237,7 +330,7 @@ pub fn parse_response(rows: &[Row], state: &Value, body: &Value) -> Result<Vec<V
             let answer = answers
                 .get(&name)
                 .and_then(Value::as_object)
-                .ok_or_else(|| format!("response has no answer {name}"))?;
+                .ok_or_else(|| Error::Response(format!("response has no answer {name}")))?;
             let (fields, keys): (Map<String, Value>, &[&str]) = match row {
                 Row::Noul(r) => (to_object(r), &["noul"]),
                 Row::Choice(r) => (to_object(r), &["choice", "confidence", "probabilities"]),
@@ -248,7 +341,7 @@ pub fn parse_response(rows: &[Row], state: &Value, body: &Value) -> Result<Vec<V
             for key in keys {
                 let value = answer
                     .get(*key)
-                    .ok_or_else(|| format!("answer {name} has no {key}"))?;
+                    .ok_or_else(|| Error::Response(format!("answer {name} has no {key}")))?;
                 out.insert((*key).to_string(), value.clone());
             }
             Ok(Value::Object(out))
@@ -268,12 +361,15 @@ fn to_object<T: Serialize>(row: &T) -> Map<String, Value> {
 pub struct RetryPolicy {
     /// Retries after the first attempt.
     pub max_retries: u32,
+    /// Delay before the first retry.
     pub initial: std::time::Duration,
+    /// Upper bound of every computed delay.
     pub max: std::time::Duration,
     /// Fraction of each delay randomly subtracted, 0 to 1.
     pub jitter: f64,
 }
 
+/// Default retry policy.
 pub const RETRY_POLICY: RetryPolicy = RetryPolicy {
     max_retries: 8,
     initial: std::time::Duration::from_millis(500),
@@ -388,7 +484,7 @@ mod tests {
                 .map(|(state, instruction, rows)| Document { state: state.clone(), instruction: instruction.clone(), questions: rows.clone() })
                 .collect();
             let parsed = parse_input(Mode::Choice, Format::Json, &serde_json::to_string(&docs).unwrap())
-                .map_err(TestCaseError::fail)?;
+                .map_err(fail)?;
             let expected: Vec<Spec> = specs.into_iter()
                 .map(|(state, instruction, rows)| Spec { state, instruction, rows: rows.into_iter().map(Row::Choice).collect() })
                 .collect();
@@ -398,7 +494,7 @@ mod tests {
         #[test]
         fn request_keeps_noul_rows_in_order(rows in noul_rows(), model in TEXT) {
             let typed: Vec<Row> = rows.iter().cloned().map(Row::Noul).collect();
-            let body = build_request(&typed, None, Value::Null, &model).map_err(TestCaseError::fail)?;
+            let body = build_request(&typed, None, Value::Null, &model).map_err(fail)?;
             let questions = body["questions"].as_object().unwrap();
             prop_assert_eq!(questions.keys().cloned().collect::<Vec<_>>(),
                 (0..rows.len()).map(question_name).collect::<Vec<_>>());
@@ -413,7 +509,7 @@ mod tests {
         #[test]
         fn request_keeps_choice_label_order(rows in choice_rows(), instruction in TEXT) {
             let typed: Vec<Row> = rows.iter().cloned().map(Row::Choice).collect();
-            let body = build_request(&typed, Some(&instruction), Value::Null, "m").map_err(TestCaseError::fail)?;
+            let body = build_request(&typed, Some(&instruction), Value::Null, "m").map_err(fail)?;
             for (i, row) in rows.iter().enumerate() {
                 let q = &body["questions"][question_name(i)];
                 prop_assert_eq!(q["criteria"].as_object().unwrap(), &row.criteria);
@@ -429,7 +525,7 @@ mod tests {
                 .map(|i| (question_name(i), json!({"type": "noul", "noul": probability(i)})))
                 .collect();
             let state = Value::String(state);
-            let out = parse_response(&typed, &state, &json!({"answers": answers})).map_err(TestCaseError::fail)?;
+            let out = parse_response(&typed, &state, &json!({"answers": answers})).map_err(fail)?;
             prop_assert_eq!(out.len(), rows.len());
             for (i, row) in rows.iter().enumerate() {
                 prop_assert_eq!(&out[i]["state"], &state);
@@ -474,8 +570,12 @@ mod tests {
         }
     }
 
+    fn fail(e: Error) -> TestCaseError {
+        TestCaseError::fail(e.to_string())
+    }
+
     fn one(specs: Result<Vec<Spec>>) -> std::result::Result<Spec, TestCaseError> {
-        let mut specs = specs.map_err(TestCaseError::fail)?;
+        let mut specs = specs.map_err(fail)?;
         prop_assert_eq!(specs.len(), 1);
         Ok(specs.remove(0))
     }

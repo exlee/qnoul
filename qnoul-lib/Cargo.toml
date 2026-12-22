@@ -1,7 +1,13 @@
 [package]
 name = "qnoul-lib"
+description = "Client for TypeSafe AI noul and choice questions"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories = ["api-bindings"]
 
 [features]
 clap = ["dep:clap"]

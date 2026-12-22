@@ -1,7 +1,13 @@
 [package]
 name = "qnoul-cli"
+description = "Ask TypeSafe AI noul and choice questions from the terminal"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories = ["command-line-utilities"]
 
 [[bin]]
 name = "qnoul"
